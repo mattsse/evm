@@ -255,13 +255,61 @@ where
 trait EvmInternalsTr: Database<Error = ErasedError> + Debug {
     fn load_account(&mut self, address: Address) -> Result<StateLoad<&Account>, EvmInternalsError>;
 
+    /// Loads an account mutably (optionally skipping the cold load) and invokes `f` with a
+    /// reference to the journaled account.
+    ///
+    /// Passing a visitor closure rather than returning the account lets the implementor keep the
+    /// journal's GAT-typed journaled account on the stack and only type-erase it to a
+    /// `&mut dyn JournaledAccountTr`, avoiding a heap allocation on every account load.
+    fn with_account_mut_skip_cold_load(
+        &mut self,
+        address: Address,
+        skip_cold_load: bool,
+        f: &mut dyn FnMut(&mut dyn JournaledAccountTr),
+    ) -> Result<StateLoad<()>, JournalLoadError<EvmInternalsError>>;
+
+    /// Loads an account mutably and invokes `f` with a reference to the journaled account.
+    fn with_account_mut(
+        &mut self,
+        address: Address,
+        f: &mut dyn FnMut(&mut dyn JournaledAccountTr),
+    ) -> Result<StateLoad<()>, EvmInternalsError> {
+        // safe to unwrap as skip_cold_load is false.
+        self.with_account_mut_skip_cold_load(address, false, f)
+            .map_err(JournalLoadError::unwrap_db_error)
+    }
+
+    /// Loads an account and its code, then invokes `f` with a reference to the journaled account.
+    fn with_account_code(
+        &mut self,
+        address: Address,
+        f: &mut dyn FnMut(&mut dyn JournaledAccountTr),
+    ) -> Result<StateLoad<()>, EvmInternalsError> {
+        let mut load_err = None;
+        let state_load = self.with_account_mut(address, &mut |account| {
+            if let Err(e) = account.load_code() {
+                load_err = Some(e);
+                return;
+            }
+            f(account);
+        })?;
+        if let Some(e) = load_err {
+            return Err(EvmInternalsError::database(e.unwrap_db_error()));
+        }
+        Ok(state_load)
+    }
+
+    /// Loads an account mutably, returning a boxed journaled account.
+    ///
+    /// Prefer [`EvmInternalsTr::with_account_mut_skip_cold_load`] which avoids the heap allocation
+    /// required to type-erase the journal's GAT-typed account.
     fn load_account_mut_skip_cold_load<'a>(
         &'a mut self,
         address: Address,
         skip_cold_load: bool,
     ) -> Result<StateLoad<Box<dyn JournaledAccountTr + 'a>>, JournalLoadError<EvmInternalsError>>;
 
-    /// Loads an account mutably.
+    /// Loads an account mutably, returning a boxed journaled account.
     fn load_account_mut<'a>(
         &'a mut self,
         address: Address,
@@ -271,6 +319,7 @@ trait EvmInternalsTr: Database<Error = ErasedError> + Debug {
             .map_err(JournalLoadError::unwrap_db_error)
     }
 
+    /// Loads an account and its code, returning a boxed journaled account.
     fn load_account_code<'a>(
         &'a mut self,
         address: Address,
@@ -282,7 +331,9 @@ trait EvmInternalsTr: Database<Error = ErasedError> + Debug {
 
     /// Increments the balance of the account.
     fn balance_incr(&mut self, address: Address, balance: U256) -> Result<(), EvmInternalsError> {
-        self.load_account_mut(address)?.incr_balance(balance);
+        self.with_account_mut(address, &mut |account| {
+            account.incr_balance(balance);
+        })?;
         Ok(())
     }
 
@@ -292,7 +343,7 @@ trait EvmInternalsTr: Database<Error = ErasedError> + Debug {
     ///
     /// If the given `balance` is the same as the account's, no journal entry is created.
     fn set_balance(&mut self, address: Address, balance: U256) -> Result<(), EvmInternalsError> {
-        self.load_account_mut(address)?.set_balance(balance);
+        self.with_account_mut(address, &mut |account| account.set_balance(balance))?;
         Ok(())
     }
 
@@ -310,7 +361,9 @@ trait EvmInternalsTr: Database<Error = ErasedError> + Debug {
     ///
     /// This creates a new journal entry with this change.
     fn bump_nonce(&mut self, address: Address) -> Result<(), EvmInternalsError> {
-        self.load_account_mut(address)?.bump_nonce();
+        self.with_account_mut(address, &mut |account| {
+            account.bump_nonce();
+        })?;
         Ok(())
     }
 
@@ -319,14 +372,17 @@ trait EvmInternalsTr: Database<Error = ErasedError> + Debug {
         address: Address,
         key: StorageKey,
     ) -> Result<StateLoad<StorageValue>, EvmInternalsError> {
-        self.load_account_mut(address)?
-            .sload(key, false)
-            .map(|i| i.map(|i| i.present_value()))
+        let mut result = None;
+        self.with_account_mut(address, &mut |account| {
+            result = Some(account.sload(key, false).map(|i| i.map(|i| i.present_value())));
+        })?;
+        result
+            .expect("closure runs on success")
             .map_err(|e| EvmInternalsError::database(e.unwrap_db_error()))
     }
 
     fn touch_account(&mut self, address: Address) -> Result<(), EvmInternalsError> {
-        self.load_account_mut(address)?.touch();
+        self.with_account_mut(address, &mut |account| account.touch())?;
         Ok(())
     }
 
@@ -349,7 +405,10 @@ trait EvmInternalsTr: Database<Error = ErasedError> + Debug {
         code: Bytecode,
         hash: B256,
     ) -> Result<(), EvmInternalsError> {
-        self.load_account_mut(address)?.set_code(hash, code);
+        let mut code = Some(code);
+        self.with_account_mut(address, &mut |account| {
+            account.set_code(hash, code.take().expect("closure runs once"));
+        })?;
         Ok(())
     }
 
@@ -359,8 +418,12 @@ trait EvmInternalsTr: Database<Error = ErasedError> + Debug {
         key: StorageKey,
         value: StorageValue,
     ) -> Result<StateLoad<SStoreResult>, EvmInternalsError> {
-        self.load_account_mut(address)?
-            .sstore(key, value, false)
+        let mut result = None;
+        self.with_account_mut(address, &mut |account| {
+            result = Some(account.sstore(key, value, false));
+        })?;
+        result
+            .expect("closure runs on success")
             .map_err(|e| EvmInternalsError::database(e.unwrap_db_error()))
     }
 
@@ -414,6 +477,20 @@ where
 {
     fn load_account(&mut self, address: Address) -> Result<StateLoad<&Account>, EvmInternalsError> {
         self.0.load_account(address).map_err(EvmInternalsError::database)
+    }
+
+    fn with_account_mut_skip_cold_load(
+        &mut self,
+        address: Address,
+        skip_cold_load: bool,
+        f: &mut dyn FnMut(&mut dyn JournaledAccountTr),
+    ) -> Result<StateLoad<()>, JournalLoadError<EvmInternalsError>> {
+        self.0
+            .load_account_mut_skip_cold_load(address, skip_cold_load)
+            // `account` is the journal's concrete GAT type which we type-erase to a stack
+            // `&mut dyn JournaledAccountTr` for the visitor, no allocation required.
+            .map(|state_load| state_load.map(|mut account| f(&mut account)))
+            .map_err(|e| e.map(EvmInternalsError::database))
     }
 
     fn load_account_mut_skip_cold_load<'a>(
@@ -552,7 +629,84 @@ impl<'a> EvmInternals<'a> {
         self.internals.load_account(address)
     }
 
-    /// Loads an account.
+    /// Loads an account mutably and invokes `f` with a reference to the journaled account,
+    /// returning its result together with the account's cold-load status.
+    ///
+    /// The journaled account is exposed via a visitor closure rather than returned directly so
+    /// that no heap allocation is required to type-erase the journal's GAT-typed account.
+    pub fn with_account_mut<R>(
+        &mut self,
+        address: Address,
+        f: impl FnOnce(&mut dyn JournaledAccountTr) -> R,
+    ) -> Result<StateLoad<R>, EvmInternalsError> {
+        let mut f = Some(f);
+        let mut out = None;
+        let state_load = self.internals.with_account_mut(address, &mut |account| {
+            out = Some((f.take().expect("closure runs once"))(account));
+        })?;
+        Ok(state_load.map(|()| out.expect("closure runs on success")))
+    }
+
+    /// Loads an account mutably, skipping cold load if specified, and invokes `f` with a reference
+    /// to the journaled account.
+    pub fn with_account_mut_skip_cold_load<R>(
+        &mut self,
+        address: Address,
+        skip_cold_load: bool,
+        f: impl FnOnce(&mut dyn JournaledAccountTr) -> R,
+    ) -> Result<StateLoad<R>, JournalLoadError<EvmInternalsError>> {
+        let mut f = Some(f);
+        let mut out = None;
+        let state_load = self.internals.with_account_mut_skip_cold_load(
+            address,
+            skip_cold_load,
+            &mut |account| {
+                out = Some((f.take().expect("closure runs once"))(account));
+            },
+        )?;
+        Ok(state_load.map(|()| out.expect("closure runs on success")))
+    }
+
+    /// Loads an account AND its code, then invokes `f` with a reference to the journaled account.
+    pub fn with_account_code<R>(
+        &mut self,
+        address: Address,
+        f: impl FnOnce(&mut dyn JournaledAccountTr) -> R,
+    ) -> Result<StateLoad<R>, EvmInternalsError> {
+        let mut f = Some(f);
+        let mut out = None;
+        let state_load = self.internals.with_account_code(address, &mut |account| {
+            out = Some((f.take().expect("closure runs once"))(account));
+        })?;
+        Ok(state_load.map(|()| out.expect("closure runs on success")))
+    }
+
+    /// Loads an account mutably and invokes a fallible `f` with a reference to the journaled
+    /// account, returning its result together with the account's cold-load status.
+    ///
+    /// Unlike [`Self::with_account_mut`], the closure may itself fail; its error is unified with
+    /// any database error raised while loading the account.
+    pub fn try_with_account_mut<R, E>(
+        &mut self,
+        address: Address,
+        f: impl FnOnce(&mut dyn JournaledAccountTr) -> Result<R, E>,
+    ) -> Result<StateLoad<R>, E>
+    where
+        E: From<EvmInternalsError>,
+    {
+        let mut f = Some(f);
+        let mut out = None;
+        let state_load = self.internals.with_account_mut(address, &mut |account| {
+            out = Some((f.take().expect("closure runs once"))(account));
+        })?;
+        let data = out.expect("closure runs on success")?;
+        Ok(state_load.map(|()| data))
+    }
+
+    /// Loads an account mutably, returning a boxed journaled account.
+    ///
+    /// Prefer [`Self::with_account_mut`] which avoids the heap allocation required to type-erase
+    /// the journal's GAT-typed account.
     pub fn load_account_mut<'b>(
         &'b mut self,
         address: Address,
@@ -560,7 +714,11 @@ impl<'a> EvmInternals<'a> {
         self.internals.load_account_mut(address)
     }
 
-    /// Loads an account mutably, skipping cold load if specified.
+    /// Loads an account mutably, skipping cold load if specified, returning a boxed journaled
+    /// account.
+    ///
+    /// Prefer [`Self::with_account_mut_skip_cold_load`] which avoids the heap allocation required
+    /// to type-erase the journal's GAT-typed account.
     pub fn load_account_mut_skip_cold_load<'b>(
         &'b mut self,
         address: Address,
@@ -570,7 +728,10 @@ impl<'a> EvmInternals<'a> {
         self.internals.load_account_mut_skip_cold_load(address, skip_cold_load)
     }
 
-    /// Loads an account AND it's code.
+    /// Loads an account AND its code, returning a boxed journaled account.
+    ///
+    /// Prefer [`Self::with_account_code`] which avoids the heap allocation required to type-erase
+    /// the journal's GAT-typed account.
     pub fn load_account_code<'b>(
         &'b mut self,
         address: Address,
